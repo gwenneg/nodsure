@@ -20,13 +20,14 @@ var (
 )
 
 const reviewColumns = `id, pr_id, repo, number, head_sha, model, effort, token_cap, context, status,
-	cancel_requested, session_id::text, tokens_used, result, error, created_at, started_at, finished_at, posted_url, attention, brief, usage`
+	cancel_requested, session_id::text, tokens_used, result, error, created_at, started_at, finished_at, posted_url, attention, brief, usage,
+	base_sha`
 
 func scanReview(row pgx.CollectableRow) (review.Review, error) {
 	var r review.Review
 	err := row.Scan(&r.ID, &r.PRID, &r.Repo, &r.Number, &r.HeadSHA, &r.Model, &r.Effort, &r.TokenCap, &r.Context,
 		&r.Status, &r.CancelRequested, &r.SessionID, &r.TokensUsed, &r.Result, &r.Error, &r.CreatedAt, &r.StartedAt,
-		&r.FinishedAt, &r.PostedURL, &r.Attention, &r.Brief, &r.Usage)
+		&r.FinishedAt, &r.PostedURL, &r.Attention, &r.Brief, &r.Usage, &r.BaseSHA)
 	return r, err
 }
 
@@ -100,14 +101,17 @@ func (s *Store) ClaimReview(ctx context.Context) (review.Review, bool, error) {
 	return r, err == nil, err
 }
 
-// StartReview stores the prompt, the diff's lines and the points the changed files call for, and
-// moves the review to running. It returns false if the user canceled it while it was being prepared.
-func (s *Store) StartReview(ctx context.Context, id int64, prompt string, lines review.DiffLines, attention []review.Attention) (bool, error) {
+// StartReview stores the job's two prompts, the diff's lines, the merge base and the points the
+// changed files call for, and moves the review to running. It returns false if the user canceled
+// it while it was being prepared.
+func (s *Store) StartReview(ctx context.Context, id int64, job review.Job) (bool, error) {
+	lines := job.Lines
 	if lines == nil {
 		lines = review.DiffLines{}
 	}
-	return s.update(ctx, `UPDATE reviews SET status = 'running', prompt = $2, diff_lines = $3, attention = $4
-		WHERE id = $1 AND status = 'preparing' AND NOT cancel_requested`, id, prompt, lines, cleanAttention(attention))
+	return s.update(ctx, `UPDATE reviews SET status = 'running', prompt = $2, diff_lines = $3, attention = $4, base_sha = $5
+		WHERE id = $1 AND status = 'preparing' AND NOT cancel_requested`, id, job.Prompt+"\n\n"+job.ReportPrompt, lines,
+		cleanAttention(job.Attention), job.BaseSHA)
 }
 
 // CancelRequested says whether the user asked to cancel the review.

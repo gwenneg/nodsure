@@ -25,7 +25,7 @@ func TestDrafts(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := review.DiffLines{"a.go": {review.SideRight: {{1, 10}}}}
-	if _, err := s.StartReview(ctx, r.ID, "prompt", lines, nil); err != nil {
+	if _, err := s.StartReview(ctx, r.ID, review.Job{Lines: lines}); err != nil {
 		t.Fatal(err)
 	}
 	drafts := review.Drafts{Main: "Please fix the retry.", Comments: []review.Comment{

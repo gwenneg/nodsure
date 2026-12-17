@@ -19,17 +19,15 @@ import (
 )
 
 type fakeStore struct {
-	mu        sync.Mutex
-	queued    []Review
-	canceled  bool // the user canceled while the review was being prepared
-	prompt    string
-	finished  map[int64]Outcome
-	failures  int // FinishReview calls to fail, as when the database is down
-	calls     int // FinishReview calls
-	running   []int64
-	reviews   map[int64]Review // for Review
-	lines     DiffLines        // from StartReview
-	attention []Attention      // from StartReview
+	mu       sync.Mutex
+	queued   []Review
+	canceled bool // the user canceled while the review was being prepared
+	finished map[int64]Outcome
+	failures int // FinishReview calls to fail, as when the database is down
+	calls    int // FinishReview calls
+	running  []int64
+	reviews  map[int64]Review // for Review
+	started  Job              // from StartReview
 }
 
 func (f *fakeStore) RunningReviews(context.Context) ([]int64, error) { return f.running, nil }
@@ -58,10 +56,10 @@ func (f *fakeStore) cancel() {
 	defer f.mu.Unlock()
 	f.canceled = true
 }
-func (f *fakeStore) StartReview(_ context.Context, _ int64, prompt string, lines DiffLines, attention []Attention) (bool, error) {
+func (f *fakeStore) StartReview(_ context.Context, _ int64, job Job) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.prompt, f.lines, f.attention = prompt, lines, attention
+	f.started = job
 	return !f.canceled, nil
 }
 func (f *fakeStore) ReviewProgress(context.Context, int64, int) (bool, error) { return false, nil }
@@ -94,17 +92,24 @@ type fakeGitHub struct {
 	cutOff bool          // the download stops halfway through a file
 }
 
-func (f fakeGitHub) PullRequest(_ context.Context, repo string, number int, sha string) (PR, error) {
-	return PR{Repo: repo, Number: number, HeadSHA: sha, Title: "Add retries", Diff: "diff", DiffTruncated: true,
+// PullRequest's merge base is "fork point", unless the review already has one.
+func (f fakeGitHub) PullRequest(_ context.Context, repo string, number int, sha, base string) (PR, error) {
+	if base == "" {
+		base = "fork point"
+	}
+	return PR{Repo: repo, Number: number, HeadSHA: sha, BaseSHA: base, Title: "Add retries", DiffTruncated: true,
+		Diff:  "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,1 +1,2 @@\n go\n+run\n",
 		Lines: DiffLines{"main.go": {SideRight: {{1, 2}}}}, Files: ChangedFiles{"main.go": false, "go.mod": false}}, f.err
 }
-func (f fakeGitHub) Tarball(context.Context, string, string) (io.ReadCloser, error) {
+
+// Tarball's main.go holds the commit it was asked for.
+func (f fakeGitHub) Tarball(_ context.Context, _, sha string) (io.ReadCloser, error) {
 	time.Sleep(f.delay)
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	_ = tw.WriteHeader(&tar.Header{Name: "o-r-abc/main.go", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
-	_, _ = tw.Write([]byte("go"))
+	_ = tw.WriteHeader(&tar.Header{Name: "o-r-abc/main.go", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(sha))})
+	_, _ = tw.Write([]byte(sha))
 	if f.cutOff { // big.bin is created, then its data stops
 		_ = tw.WriteHeader(&tar.Header{Name: "o-r-abc/big.bin", Typeflag: tar.TypeReg, Mode: 0o644, Size: 1 << 20})
 		_, _ = tw.Write(make([]byte, 100))
@@ -166,20 +171,26 @@ func TestBroker(t *testing.T) {
 			if job.Model != "sonnet" || job.Effort != "high" || job.TokenCap != 1000 || job.SessionID != "s" {
 				t.Errorf("job = %+v, want the review's options", job)
 			}
-			if b, err := os.ReadFile(filepath.Join(job.Dir, "main.go")); err != nil || string(b) != "go" {
-				t.Errorf("checkout main.go = %q, %v", b, err)
+			// The package has the code at the commit the user saw in the queue and at the merge base,
+			// and the api's files about the change.
+			for file, want := range map[string]string{"head/main.go": "seen", "base/main.go": "fork point",
+				"review/changed_files.txt": "M +1 -0 diff.patch:1 main.go\n", "review/diff.patch": "diff --git a/main.go"} {
+				if b, err := os.ReadFile(filepath.Join(job.Dir, file)); err != nil || !strings.HasPrefix(string(b), want) {
+					t.Errorf("package %s = %q, %v; want %q", file, b, err, want)
+				}
 			}
-			// The diff's lines are stored for the review's comments.
-			if !reflect.DeepEqual(st.lines, DiffLines{"main.go": {SideRight: {{1, 2}}}}) {
-				t.Errorf("stored lines = %v, want the PR's", st.lines)
+			// The diff's lines are stored for the review's comments, and the merge base to build the
+			// same package again.
+			if !reflect.DeepEqual(st.started.Lines, DiffLines{"main.go": {SideRight: {{1, 2}}}}) || st.started.BaseSHA != "fork point" {
+				t.Errorf("stored lines = %v, base %q; want the PR's", st.started.Lines, st.started.BaseSHA)
 			}
-			// So are the points the changed files call for: the dependencies, and the diff too long for the prompt.
-			if len(st.attention) != 2 || st.attention[0].Title != "Dependencies" || st.attention[1].Title != "Diff too long for the prompt" {
-				t.Errorf("stored attention = %+v, want the PR's", st.attention)
+			// So are the points the changed files call for: the dependencies, and the diff too large.
+			if a := st.started.Attention; len(a) != 2 || a[0].Title != "Dependencies" || a[1].Title != "Diff too large" {
+				t.Errorf("stored attention = %+v, want the PR's", a)
 			}
-			// The review covers the commit the user saw in the queue.
-			if !strings.Contains(st.prompt, "head commit seen") || job.Prompt != st.prompt {
-				t.Errorf("prompt doesn't name the queued commit:\n%s", st.prompt)
+			// The review is /code-review on the package's diff, then its report.
+			if job.Prompt != "/code-review medium review/diff.patch" || job.Prompt != st.started.Prompt || job.ReportPrompt != ReportPrompt("") {
+				t.Errorf("prompts = %q, then %.60q; want /code-review on the diff, then the report's", job.Prompt, job.ReportPrompt)
 			}
 			// The worker's request can end before the outcome is stored.
 			ended, cancel := context.WithCancel(t.Context())
@@ -414,9 +425,12 @@ func TestWorkerConnected(t *testing.T) {
 // An ended review's code is downloaded again for `worker continue`, and deleted after. The code of
 // an active one is its run's.
 func TestPrepareContinue(t *testing.T) {
-	ended := Review{ID: 4, Repo: "o/r", HeadSHA: "seen", Model: "haiku", Effort: "low", SessionID: "s4", Status: StatusDone}
+	ended := Review{ID: 4, Repo: "o/r", HeadSHA: "seen", BaseSHA: "first", Model: "haiku", Effort: "low", SessionID: "s4", Status: StatusDone}
 	running := ended
 	running.ID, running.Status = 5, StatusRunning
+	// A review from before review packages: claude ran in the code at its head, alone.
+	old := ended
+	old.ID, old.BaseSHA = 3, ""
 	tests := []struct {
 		name string
 		id   int64
@@ -424,13 +438,14 @@ func TestPrepareContinue(t *testing.T) {
 		err  error // nil for a download
 	}{
 		{"ended", 4, fakeGitHub{}, nil},
+		{"ended before review packages", 3, fakeGitHub{}, nil},
 		{"running", 5, fakeGitHub{}, ErrActive},
 		{"unknown", 6, fakeGitHub{}, ErrUnknownReview},
 		{"download cut off", 4, fakeGitHub{cutOff: true}, ErrDownload},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			st := &fakeStore{reviews: map[int64]Review{4: ended, 5: running}}
+			st := &fakeStore{reviews: map[int64]Review{3: old, 4: ended, 5: running}}
 			b := NewBroker(st, tt.gh, t.TempDir())
 			// A checkout left by an earlier continue, or the running review's own.
 			if err := os.MkdirAll(filepath.Join(b.checkouts, strconv.FormatInt(tt.id, 10), "old"), 0o755); err != nil {
@@ -440,25 +455,36 @@ func TestPrepareContinue(t *testing.T) {
 			_, oldErr := os.Stat(filepath.Join(b.checkouts, strconv.FormatInt(tt.id, 10), "old"))
 			switch {
 			case tt.err == nil:
-				want := Resume{SessionID: "s4", Model: "haiku", Effort: "low", Dir: filepath.Join(b.checkouts, "4"), Download: got.Download}
+				want := Resume{SessionID: "s4", Model: "haiku", Effort: "low", Dir: filepath.Join(b.checkouts, strconv.FormatInt(tt.id, 10)),
+					Download: got.Download}
 				if err != nil || got != want || got.Download == "" {
 					t.Fatalf("PrepareContinue() = %+v, %v; want %+v", got, err, want)
 				}
-				if body, err := os.ReadFile(filepath.Join(got.Dir, "main.go")); err != nil || string(body) != "go" || oldErr == nil {
-					t.Errorf("checkout: main.go = %q, %v; old files kept: %v", body, err, oldErr == nil)
+				// The package the review had, with the same base.
+				files := map[string]string{"head/main.go": "seen", "base/main.go": "first", "review/intent.json": "{"}
+				if tt.id == old.ID {
+					files = map[string]string{"main.go": "seen"}
+				}
+				for file, want := range files {
+					if body, err := os.ReadFile(filepath.Join(got.Dir, file)); err != nil || !strings.HasPrefix(string(body), want) {
+						t.Errorf("checkout: %s = %q, %v; want %q", file, body, err, want)
+					}
+				}
+				if oldErr == nil {
+					t.Error("the files of an earlier checkout were kept")
 				}
 				// A session continued again replaces the download; the first one's cleanup keeps it.
-				again, err := b.PrepareContinue(t.Context(), 4)
+				again, err := b.PrepareContinue(t.Context(), tt.id)
 				if err != nil || again.Download == got.Download {
 					t.Fatalf("PrepareContinue() again = %+v, %v; want a new download", again, err)
 				}
-				if err := b.RemoveCheckout(t.Context(), 4, got.Download); err != nil {
+				if err := b.RemoveCheckout(t.Context(), tt.id, got.Download); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := os.Stat(got.Dir); err != nil {
 					t.Error("an earlier session's cleanup deleted the newer download")
 				}
-				if err := b.RemoveCheckout(t.Context(), 4, again.Download); err != nil {
+				if err := b.RemoveCheckout(t.Context(), tt.id, again.Download); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := os.Stat(got.Dir); err == nil {

@@ -181,9 +181,12 @@ function ReviewForm({
           value={context}
           maxLength={options.maxContextLength}
           rows={3}
-          placeholder="For example: focus on the retry logic, the migration was agreed in the issue…"
+          placeholder="For example: the migration was agreed in the issue, the API change is intended…"
           onChange={(e) => setContext(e.target.value)}
         />
+        <span className="meta">
+          Used for the draft main comment, the points to look at and the quick read. It doesn't change what the review looks for.
+        </span>
       </label>
       <div>
         <button type="submit" disabled={busy}>

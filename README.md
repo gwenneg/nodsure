@@ -83,16 +83,19 @@ Only `web` is published, on `127.0.0.1:8080`. In dev mode, Postgres is also on `
 
 Each PR in the list has a **Review** button. Pick the model (Sonnet by default), the effort, a token cap, and optionally some context for the AI, then start it. Reviews run one at a time, with your Claude subscription through the `claude` CLI, never the paid API:
 
-1. The api downloads the PR's code at the commit shown in the list, into a volume the worker can only read.
-2. The worker runs `claude -p` in that folder. Claude can only use Read, Grep and Glob, and can't read anything outside the folder.
-3. The page shows the progress and the token count (cache reads are not counted). Cancel stops the review at once, and so does reaching the cap.
-4. The review appears under the PR. The code is deleted, and the Claude session is kept in the worker's volume.
+1. The api downloads the PR's code into a volume the worker can only read: at the commit shown in the list, and at the commit the PR starts from. It adds the PR's diff, title, description and commit messages.
+2. The worker runs Claude Code's own `/code-review`, at its `medium` level, on the diff in that folder. Claude can only use Read, Grep and Glob, and can't read anything outside the folder.
+3. In the same Claude session, the worker asks for the review's report: the draft comments for GitHub, the points to look at and the quick read on the PR's card. Your context is only used here. It doesn't change what the review looks for.
+4. The page shows the progress and the token count (cache reads are not counted). Cancel stops the review at once. `claude` only says what `/code-review` used when it ends: until then the count stays at 0, and that step can pass the cap. After it, reaching the cap stops the review at once. With Sonnet, `/code-review` used 33,000 to 204,000 tokens on 30 PRs of open source projects.
+5. The review appears under the PR. The code is deleted, and the Claude session is kept in the worker's volume.
 
-The worker stops a review right away if `claude` reports that it uses an API key instead of your subscription token, and it never passes API key variables to `claude`.
+NodSure has no review instructions of its own: what `/code-review` looks for comes with the `claude` CLI, at the version set in `backend/Dockerfile` (`CLAUDE_VERSION`). A new version can review differently. The effort in the form is the model's thinking effort, not the level of `/code-review`.
+
+The worker never passes API key variables to `claude`, and it stops a review if `claude` reports that it uses an API key instead of your subscription token. `claude` reports it when `/code-review` ends, so that step has already run by then.
 
 ### Post comments to GitHub
 
-A finished review also drafts comments for the PR author: a main comment, and inline comments that each start with a severity, such as `[High]`. Open **Comments for GitHub** under the review to edit, delete or add comments. Edits are saved when a field loses focus.
+A finished review also drafts comments for the PR author: a main comment, and one inline comment for each finding, which starts with the review's severity: `[Important]`, `[Nit]` or `[Pre-existing]`. A finding gets a comment only if the report copied it from the review word for word. If the report changed or left out a finding, the review says so, and its text still has every finding. Open **Comments for GitHub** under the review to edit, delete or add comments. Edits are saved when a field loses focus.
 
 When you're ready, pick the verdict (Comment, Approve or Request changes) and post. It's one GitHub review, at the commit the AI reviewed:
 
@@ -109,7 +112,7 @@ A finished review shows a command to continue it in a terminal:
 make continue REVIEW=12   # in the repo folder, with the stack running
 ```
 
-It downloads the PR's code again, at the reviewed commit, and opens the review's claude session in the worker container, with the same read-only tools. Ask what you want, then quit claude (`/exit`): the code is deleted again. It uses your Claude subscription, and the session's earlier messages count again.
+It downloads the PR's code again, at the reviewed commits, and opens the review's claude session in the worker container, with the same read-only tools. Ask what you want, then quit claude (`/exit`): the code is deleted again. It uses your Claude subscription, and the session's earlier messages count again.
 
 - The first time, claude shows its own setup screens (theme, security notes).
 - For each review, claude first asks whether you trust the folder. Choose Yes: the review's flags still ignore the PR's settings, hooks, CLAUDE.md and MCP servers, and claude can only read files, in that folder only. It doesn't ask again for that review.

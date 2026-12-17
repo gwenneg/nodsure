@@ -31,8 +31,8 @@ type fakeGitHub struct {
 // tooLarge in diffs answers like GitHub for a PR past 300 files.
 const tooLarge = "406"
 
-// bigDiff is longer than the prompt takes, with a hunk at the end.
-var bigDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,1 @@\n-" + strings.Repeat("x", maxDiff) +
+// bigDiff has two files, with a hunk at the end.
+var bigDiff = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,1 @@\n-" + strings.Repeat("x", 1000) +
 	"\n+y\ndiff --git a/z.go b/z.go\n--- a/z.go\n+++ b/z.go\n@@ -5,1 +5,2 @@\n z\n+w\n"
 
 func (f fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -276,48 +276,73 @@ func TestPublicRepo(t *testing.T) {
 	}
 }
 
-// The diff matches the commit that is checked out, even after the author pushed to a fork.
+// compared is GitHub's comparison of two commits, as JSON: where they part, and the commits since.
+func compared(mergeBase string, messages ...string) map[string]any {
+	commits := []map[string]any{}
+	for _, m := range messages {
+		commits = append(commits, map[string]any{"commit": map[string]any{"message": m}})
+	}
+	return map[string]any{"merge_base_commit": map[string]any{"sha": mergeBase}, "commits": commits}
+}
+
+// The diff matches the commit that is checked out, even after the author pushed to a fork, and
+// starts from the merge base, or from the base an earlier package of the review had.
 func TestPullRequestDiff(t *testing.T) {
 	pull := func(repo any) map[string]any {
-		return map[string]any{"title": "Fix", "body": "Body", "base": map[string]any{"ref": "main"},
+		return map[string]any{"title": "Fix", "body": "Body", "base": map[string]any{"ref": "release-1", "sha": "tip"},
 			"head": map[string]any{"sha": "new", "repo": repo}}
 	}
 	f := fakeGitHub{
 		repos: map[string]map[string]any{
-			"o/r/pulls/7":  pull(map[string]any{"full_name": "fork/r"}),
-			"o/r/pulls/8":  pull(nil), // the fork was deleted
-			"o/r/pulls/9":  pull(map[string]any{"full_name": "fork/r"}),
-			"o/r/pulls/10": pull(map[string]any{"full_name": "fork/r"}),
+			"o/r/pulls/7":                         pull(map[string]any{"full_name": "fork/r"}),
+			"o/r/pulls/8":                         pull(nil), // the fork was deleted
+			"o/r/pulls/9":                         pull(map[string]any{"full_name": "fork/r"}),
+			"o/r/compare/release-1...fork:r:new":  compared("fork point", "Fix the retry", "Add a test"),
+			"o/r/compare/release-1...fork:r:old":  compared("fork point"),
+			"o/r/compare/release-1...fork:r:lost": compared(""),
+			"o/r/compare/first...fork:r:new":      compared("first"),
 		},
 		diffs: map[string]string{
-			"/repos/o/r/pulls/7":                   "diff at new",
-			"/repos/o/r/compare/main...fork:r:old": "diff at old",
-			"/repos/o/r/pulls/9":                   tooLarge,
-			"/repos/o/r/pulls/10":                  bigDiff,
-			"/repos/o/r/compare/main...fork:r:new": "diff of 400 files",
+			"/repos/o/r/pulls/7":                         "diff at new",
+			"/repos/o/r/compare/release-1...fork:r:old":  "diff at old",
+			"/repos/o/r/compare/release-1...fork:r:lost": "diff at lost",
+			"/repos/o/r/compare/first...fork:r:new":      "diff from first",
+			"/repos/o/r/pulls/8":                         "diff without the fork",
+			"/repos/o/r/pulls/9":                         tooLarge,
+			"/repos/o/r/compare/release-1...fork:r:new":  "diff of 400 files",
 		},
 	}
 	c := newTestClient(t, f)
 	tests := []struct {
-		number    int
-		sha, want string
+		number         int
+		sha, base      string
+		want, wantBase string
 	}{
-		{7, "new", "diff at new"},
-		{7, "old", "diff at old"}, // the author pushed since the queue was checked
-		{8, "old", ""},
-		{9, "new", "diff of 400 files"}, // GitHub refuses the PR's own diff
+		{7, "new", "", "diff at new", "fork point"},
+		{7, "old", "", "diff at old", "fork point"},     // the author pushed since the queue was checked
+		{7, "new", "first", "diff from first", "first"}, // an ended review's package, built again
+		{8, "old", "", "", ""},
+		{7, "lost", "", "", ""},                               // no merge base: the code before the PR is unknown
+		{8, "new", "", "diff without the fork", "tip"},        // the base branch as the PR last saw it
+		{8, "new", "first", "diff without the fork", "first"}, // built again: only the PR's own diff is left
+		{9, "new", "", "diff of 400 files", "fork point"},     // GitHub refuses the PR's own diff
 	}
 	for _, tt := range tests {
-		pr, err := c.PullRequest(t.Context(), "o/r", tt.number, tt.sha)
+		pr, err := c.PullRequest(t.Context(), "o/r", tt.number, tt.sha, tt.base)
 		if tt.want == "" {
 			if err == nil {
 				t.Errorf("#%d at %s: no error, want one: the commit can't be found", tt.number, tt.sha)
 			}
 			continue
 		}
-		if err != nil || pr.Diff != tt.want || pr.HeadSHA != tt.sha {
-			t.Errorf("#%d at %s = %q at %s, %v; want %q", tt.number, tt.sha, pr.Diff, pr.HeadSHA, err, tt.want)
+		if err != nil || pr.Diff != tt.want || pr.HeadSHA != tt.sha || pr.BaseSHA != tt.wantBase {
+			t.Errorf("#%d at %s from %q = %q at %s from %s, %v; want %q from %s", tt.number, tt.sha, tt.base, pr.Diff, pr.HeadSHA,
+				pr.BaseSHA, err, tt.want, tt.wantBase)
 		}
+	}
+	pr, _ := c.PullRequest(t.Context(), "o/r", 7, "new", "")
+	if want := []string{"Fix the retry", "Add a test"}; !reflect.DeepEqual(pr.Commits, want) {
+		t.Errorf("commit messages = %q, want %q", pr.Commits, want)
 	}
 }
 
@@ -336,19 +361,20 @@ func TestTarballOutlastsRequestTimeout(t *testing.T) {
 	}
 }
 
-// The prompt gets the diff's start, and the lines comments can be on come from all of it.
+// The package gets the whole diff, with the lines comments can be on.
 func TestPullRequestLines(t *testing.T) {
 	f := fakeGitHub{
 		repos: map[string]map[string]any{"o/r/pulls/10": {"title": "Big", "base": map[string]any{"ref": "main"},
-			"head": map[string]any{"sha": "new", "repo": map[string]any{"full_name": "fork/r"}}}},
+			"head": map[string]any{"sha": "new", "repo": map[string]any{"full_name": "fork/r"}}},
+			"o/r/compare/main...fork:r:new": compared("fork point")},
 		diffs: map[string]string{"/repos/o/r/pulls/10": bigDiff},
 	}
-	pr, err := newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new")
+	pr, err := newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !pr.DiffTruncated || len(pr.Diff) != maxDiff {
-		t.Errorf("diff of %d bytes, truncated %v; want the first %d", len(pr.Diff), pr.DiffTruncated, maxDiff)
+	if pr.DiffTruncated || pr.Diff != bigDiff {
+		t.Errorf("diff of %d bytes, truncated %v; want all %d", len(pr.Diff), pr.DiffTruncated, len(bigDiff))
 	}
 	want := review.DiffLines{"a.go": {"RIGHT": {{1, 1}}, "LEFT": {{1, 1}}}, "z.go": {"RIGHT": {{5, 6}}, "LEFT": {{5, 5}}}}
 	if !reflect.DeepEqual(pr.Lines, want) {
@@ -358,20 +384,25 @@ func TestPullRequestLines(t *testing.T) {
 		t.Errorf("files = %v, want %v", pr.Files, wantFiles)
 	}
 
-	// A diff too long to read whole is cut in its last file's hunk: the files before it keep their lines.
-	defer func(n int64) { maxDiffLines = n }(maxDiffLines)
-	maxDiffLines = int64(len(bigDiff) - 3)
-	pr, err = newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new")
+	// A diff too large to download whole is cut in its last file's hunk: the files before it are
+	// kept, with their lines.
+	defer func(n int64) { maxDiff = n }(maxDiff)
+	maxDiff = int64(len(bigDiff) - 3)
+	pr, err = newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := (review.DiffLines{"a.go": want["a.go"]}); !reflect.DeepEqual(pr.Lines, want) {
 		t.Errorf("lines of a cut diff = %v, want %v", pr.Lines, want)
 	}
+	if !pr.DiffTruncated || !strings.HasSuffix(pr.Diff, "\n+y\n") {
+		t.Errorf("cut diff ends with %q, truncated %v; want it to end with its last whole file", pr.Diff[max(0, len(pr.Diff)-20):], pr.DiffTruncated)
+	}
+	maxDiff = 64 << 20
 
 	// A diff that doesn't parse has no lines, and no files: nil says they couldn't be read.
 	f.diffs["/repos/o/r/pulls/10"] = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,9 +1,9 @@\n-x\n"
-	pr, err = newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new")
+	pr, err = newTestClient(t, f).PullRequest(t.Context(), "o/r", 10, "new", "")
 	if err != nil || len(pr.Lines) != 0 || pr.Files != nil {
 		t.Errorf("PullRequest() of a broken diff = lines %v, files %v, %v; want none, nil", pr.Lines, pr.Files, err)
 	}

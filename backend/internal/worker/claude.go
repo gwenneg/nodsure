@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ type Claude struct {
 // Report sends the token count to the api and returns whether to stop.
 type Report func(ctx context.Context, tokens int) (stop bool, err error)
 
-// usage is claude's token count of one message, or of the whole run in the result event.
+// usage is claude's token count of one message, or of one run in the result event.
 type usage struct {
 	Input         int `json:"input_tokens"`
 	CacheCreation int `json:"cache_creation_input_tokens"`
@@ -69,7 +70,17 @@ type event struct {
 		// claude sends it when the message starts: the output it counts so far is a few tokens.
 		Usage usage `json:"usage"`
 	} `json:"message"`
-	Usage *usage `json:"usage"` // in the result event: the whole run's, final
+	// In the result event: the run's own count, final. All zeros after /code-review, which runs in a
+	// fork the run doesn't count.
+	Usage *usage `json:"usage"`
+	// In the result event: the session's count by model, forks included.
+	ModelUsage map[string]struct {
+		Input         int `json:"inputTokens"`
+		CacheCreation int `json:"cacheCreationInputTokens"`
+		CacheRead     int `json:"cacheReadInputTokens"`
+		Output        int `json:"outputTokens"`
+		Thinking      int `json:"thinkingTokens"`
+	} `json:"modelUsage"`
 	// With --include-partial-messages, claude streams each message as it's written.
 	Event struct {
 		Type    string `json:"type"` // message_start, content_block_delta, message_delta, ...
@@ -89,7 +100,36 @@ type event struct {
 	Result           string          `json:"result"`
 	IsError          bool            `json:"is_error"`
 	CostUSD          *float64        `json:"total_cost_usd"`    // in the result event, at API list price
-	StructuredOutput json.RawMessage `json:"structured_output"` // the answer, checked against review.OutputSchema
+	StructuredOutput json.RawMessage `json:"structured_output"` // the report, checked against review.OutputSchema
+}
+
+// sessionUsage is the session's count from a result event, or false if claude gave none.
+func (e *event) sessionUsage() (review.Usage, bool) {
+	var u review.Usage
+	for _, m := range e.ModelUsage {
+		u.Input += m.Input
+		u.CacheWrite += m.CacheCreation
+		u.CacheRead += m.CacheRead
+		u.Output += m.Output
+		u.Thinking += m.Thinking
+	}
+	return u, len(e.ModelUsage) > 0
+}
+
+// runUsage is the run's own count from a result event, or false if claude gave none.
+func (e *event) runUsage() (review.Usage, bool) {
+	if e.Usage == nil {
+		return review.Usage{}, false
+	}
+	return e.Usage.review(), true
+}
+
+// wholeSession says whether a resumed run's result counts the session's earlier runs too, in its
+// cost and its count by model. claude 2.1.352 does: the count by model then has more output than
+// the run's own.
+func (e *event) wholeSession() bool {
+	session, ok := e.sessionUsage()
+	return ok && e.Usage != nil && session.Output > e.Usage.Output
 }
 
 var errTimeout = errors.New("the review took too long")
@@ -117,25 +157,88 @@ func (m message) used() review.Usage {
 // maxLine is the longest line of claude's output the worker reads.
 var maxLine = 64 << 20
 
-// Flags are the claude flags of every run in a PR's checkout, which the PR author controls: the
-// review, and a session continued from it. Read, Grep and Glob are the only tools. --restricted
+// Flags are the claude flags of every run in a PR's review package, which the PR author controls:
+// the review, and a session continued from it. Read, Grep and Glob are the only tools. --restricted
 // ignores the settings files, so the repo's .claude/settings.json can't add hooks (which would run
-// commands next to the token) or env, and it keeps the file tools inside the checkout. --safe-mode
+// commands next to the token) or env, and it keeps the file tools inside the package. --safe-mode
 // also ignores the repo's CLAUDE.md, skills, agents and commands.
 func Flags(model, effort string) []string {
 	return []string{"--model", model, "--effort", effort, "--tools", "Read,Grep,Glob",
 		"--permission-mode", "dontAsk", "--restricted", "--safe-mode", "--strict-mcp-config"}
 }
 
-// Run runs one review in the PR's checkout, with Flags.
-func (c Claude) Run(ctx context.Context, job review.Job, report Report) review.Outcome {
-	ctx, cancel := context.WithTimeoutCause(ctx, c.Timeout, errTimeout)
-	defer cancel()
-	args := append([]string{"-p"}, Flags(job.Model, job.Effort)...)
-	args = append(args, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--session-id", job.SessionID,
-		"--json-schema", review.OutputSchema)
-	cmd := exec.CommandContext(ctx, c.Bin, args...)
-	cmd.Dir, cmd.Env, cmd.Stdin = job.Dir, c.Env, strings.NewReader(job.Prompt)
+// noDrafts ends the note of a review that has its text, but not its report.
+const noDrafts = "no comments were drafted for GitHub"
+
+// run is one review: claude's two steps in one session, and what they used.
+type run struct {
+	claude Claude
+	job    review.Job
+	cancel context.CancelFunc
+
+	mu                   sync.Mutex         // the progress goroutine reads the usage and may stop the run
+	before               review.Usage       // what the steps that ended used
+	used                 map[string]message // the current step's messages, by id: claude repeats a message's usage for each content block
+	current              string             // the message being written
+	text                 string             // the latest text, kept when a run is stopped
+	forked               bool               // claude started a fork, as /code-review does
+	stopStatus, stopNote string
+}
+
+// stop ends the review with a status. The first call wins.
+func (r *run) stop(status, note string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopStatus == "" {
+		r.stopStatus, r.stopNote = status, note
+		r.cancel()
+	}
+}
+
+// stopped returns the status and note the review was stopped with, or "".
+func (r *run) stopped() (status, note string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopStatus, r.stopNote
+}
+
+// tokens is what the review used so far.
+func (r *run) tokens() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.before.Tokens() + sum(r.used).Tokens()
+}
+
+// settle ends a step. claude's own count of it, when it gave one, replaces the messages' counts:
+// final for the messages that ended, estimated for the one claude was writing.
+func (r *run) settle(final review.Usage, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !ok {
+		final = sum(r.used)
+	}
+	r.before.Input += final.Input
+	r.before.CacheWrite += final.CacheWrite
+	r.before.CacheRead += final.CacheRead
+	r.before.Output += final.Output
+	r.before.Thinking += final.Thinking
+	r.used, r.current = map[string]message{}, ""
+}
+
+// step is how one run of claude ended.
+type step struct {
+	startErr error
+	result   *event // nil when claude stopped without one
+	waitErr  error
+	stderr   string
+}
+
+// step runs claude once in the review's package, with Flags, and counts what it uses.
+func (r *run) step(ctx context.Context, prompt string, flags ...string) step {
+	args := append([]string{"-p"}, Flags(r.job.Model, r.job.Effort)...)
+	args = append(args, "--output-format", "stream-json", "--verbose", "--include-partial-messages")
+	cmd := exec.CommandContext(ctx, r.claude.Bin, append(args, flags...)...)
+	cmd.Dir, cmd.Env, cmd.Stdin = r.job.Dir, r.claude.Env, strings.NewReader(prompt)
 	stderr := &tail{max: 4096}
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
@@ -143,25 +246,94 @@ func (c Claude) Run(ctx context.Context, job review.Job, report Report) review.O
 		err = cmd.Start()
 	}
 	if err != nil {
-		return review.Outcome{Status: review.StatusFailed, Error: "start claude: " + err.Error()}
+		return step{startErr: err}
 	}
-
-	var (
-		mu                   sync.Mutex             // the progress goroutine reads usage and may stop the run
-		used                 = map[string]message{} // by id: claude repeats a message's usage for each content block
-		current              string                 // the message being written
-		text                 string                 // the latest text, kept when a run is stopped
-		result               *event
-		stopStatus, stopNote string
-	)
-	stop := func(status, note string) {
-		mu.Lock()
-		defer mu.Unlock()
-		if stopStatus == "" {
-			stopStatus, stopNote = status, note
-			cancel()
+	var result *event
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, min(64<<10, maxLine)), maxLine) // the limit is the larger of the two
+	for scanner.Scan() {
+		var e event
+		if json.Unmarshal(scanner.Bytes(), &e) != nil {
+			continue
+		}
+		if e.Type == "system" && e.Subtype == "init" && e.APIKeySource != "none" {
+			r.stop(review.StatusFailed, fmt.Sprintf("stopped: claude was not using the subscription token (apiKeySource %q)", e.APIKeySource))
+		}
+		r.mu.Lock()
+		switch e.Type {
+		case "system":
+			r.forked = r.forked || e.Subtype == "task_started"
+		case "stream_event":
+			switch ev := e.Event; ev.Type {
+			case "message_start":
+				r.current = ev.Message.ID
+				r.used[r.current] = message{usage: ev.Message.Usage.review()}
+			case "content_block_delta":
+				m := r.used[r.current]
+				m.bytes += len(ev.Delta.Text) + len(ev.Delta.PartialJSON)
+				if ev.Delta.EstimatedTokens != nil {
+					m.thinking += *ev.Delta.EstimatedTokens
+				}
+				r.used[r.current] = m
+			case "message_delta":
+				if ev.Usage != nil {
+					r.used[r.current] = message{usage: ev.Usage.review()}
+				}
+			}
+		case "assistant":
+			// /code-review's fork isn't streamed as it writes. claude sends its turns that call a
+			// tool as messages, with their count, but only when the fork ends (claude 2.1.352). Its
+			// last turn, the answer, doesn't come at all: the result's count has it.
+			m := r.used[e.Message.ID]
+			m.usage = e.Message.Usage.review()
+			r.used[e.Message.ID] = m
+			for _, block := range e.Message.Content {
+				if block.Type == "text" && block.Text != "" {
+					r.text = block.Text
+				}
+			}
+		case "result":
+			result = &e
+		}
+		r.mu.Unlock()
+		if r.tokens() > r.job.TokenCap {
+			r.stop(review.StatusCapped, fmt.Sprintf("stopped at the token cap of %d", r.job.TokenCap))
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		// claude would block writing the rest of its output, and Wait would wait for it.
+		r.stop(review.StatusFailed, "stopped: could not read claude's output: "+err.Error())
+	}
+	return step{result: result, waitErr: cmd.Wait(), stderr: stderr.String()}
+}
+
+// noResult says why a run of claude ended without a result.
+func (r *run) noResult(ctx context.Context, s step) string {
+	switch {
+	case errors.Is(context.Cause(ctx), errTimeout):
+		return "stopped after " + r.claude.Timeout.String()
+	case ctx.Err() != nil:
+		return "stopped: the worker was shut down"
+	case s.startErr != nil:
+		return "start claude: " + s.startErr.Error()
+	default:
+		return fmt.Sprintf("claude stopped without a result (%v): %s", s.waitErr, s.stderr)
+	}
+}
+
+// Run runs one review in its package, with Flags, as two runs of claude in one session. The first
+// is /code-review (job.Prompt): its answer is the review's text. The second asks for the review's
+// report (job.ReportPrompt), which gives the draft comments and what the PR's card shows. It can't
+// be one run: with a schema, /code-review's fork answers the schema itself and returns no review.
+//
+// While /code-review runs, claude prints almost nothing (measured with claude 2.1.352): its init
+// event, its messages and its count come when it ends. So the token count, the token cap and the
+// subscription check act at the end of the first run, then all along the second. Cancel and the
+// timeout stop either run at once.
+func (c Claude) Run(ctx context.Context, job review.Job, report Report) review.Outcome {
+	ctx, cancel := context.WithTimeoutCause(ctx, c.Timeout, errTimeout)
+	defer cancel()
+	r := &run{claude: c, job: job, cancel: cancel, used: map[string]message{}}
 
 	// Progress goes out on a timer, not on claude's output: claude prints nothing while it writes
 	// a long block, such as a long thinking turn, and Cancel must still stop it.
@@ -177,112 +349,114 @@ func (c Claude) Run(ctx context.Context, job review.Job, report Report) review.O
 				return
 			case <-t.C:
 			}
-			mu.Lock()
-			tokens := sum(used).Tokens()
-			mu.Unlock()
-			if halt, err := report(tick, tokens); err == nil && halt {
-				stop(review.StatusCanceled, "")
+			if halt, err := report(tick, r.tokens()); err == nil && halt {
+				r.stop(review.StatusCanceled, "")
 			}
 		}
 	}()
-
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, min(64<<10, maxLine)), maxLine) // the limit is the larger of the two
-	for scanner.Scan() {
-		var e event
-		if json.Unmarshal(scanner.Bytes(), &e) != nil {
-			continue
-		}
-		if e.Type == "system" && e.Subtype == "init" && e.APIKeySource != "none" {
-			stop(review.StatusFailed, fmt.Sprintf("stopped: claude was not using the subscription token (apiKeySource %q)", e.APIKeySource))
-		}
-		mu.Lock()
-		switch e.Type {
-		case "stream_event":
-			switch ev := e.Event; ev.Type {
-			case "message_start":
-				current = ev.Message.ID
-				used[current] = message{usage: ev.Message.Usage.review()}
-			case "content_block_delta":
-				m := used[current]
-				m.bytes += len(ev.Delta.Text) + len(ev.Delta.PartialJSON)
-				if ev.Delta.EstimatedTokens != nil {
-					m.thinking += *ev.Delta.EstimatedTokens
-				}
-				used[current] = m
-			case "message_delta":
-				if ev.Usage != nil {
-					used[current] = message{usage: ev.Usage.review()}
-				}
-			}
-		case "assistant":
-			m := used[e.Message.ID]
-			m.usage = e.Message.Usage.review()
-			used[e.Message.ID] = m
-			for _, block := range e.Message.Content {
-				if block.Type == "text" && block.Text != "" {
-					text = block.Text
-				}
-			}
-		case "result":
-			result = &e
-		}
-		tokens := sum(used).Tokens()
-		mu.Unlock()
-		if tokens > job.TokenCap {
-			stop(review.StatusCapped, fmt.Sprintf("stopped at the token cap of %d", job.TokenCap))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		// claude would block writing the rest of its output, and Wait would wait for it.
-		stop(review.StatusFailed, "stopped: could not read claude's output: "+err.Error())
-	}
-	waitErr := cmd.Wait()
+	o, cost := r.review(ctx)
 	stopTicking()
 	<-ticking
 
-	// The tokens are added after, whichever way the run ended.
-	o := func() review.Outcome {
-		switch {
-		case stopStatus != "":
-			return review.Outcome{Status: stopStatus, Result: text, Error: stopNote}
-		case result != nil && !result.IsError:
-			var out review.Output
-			if err := json.Unmarshal(result.StructuredOutput, &out); err != nil || out.Review == "" {
-				// claude may give up on the schema: its last text is all there is, without drafts.
-				if strings.TrimSpace(result.Result) == "" {
-					return review.Outcome{Status: review.StatusFailed, Error: "claude returned no answer"}
-				}
-				return review.Outcome{Status: review.StatusDone, Result: result.Result,
-					Error: "claude didn't return its answer in the expected format: no comments were drafted for GitHub"}
-			}
-			drafts := out.Drafts()
-			return review.Outcome{Status: review.StatusDone, Result: out.Review, Drafts: &drafts,
-				Attention: out.ModelAttention(), Brief: out.Brief}
-		case result != nil:
-			return review.Outcome{Status: review.StatusFailed, Result: text, Error: result.Result}
-		case errors.Is(context.Cause(ctx), errTimeout):
-			return review.Outcome{Status: review.StatusFailed, Result: text, Error: "stopped after " + c.Timeout.String()}
-		case ctx.Err() != nil:
-			return review.Outcome{Status: review.StatusFailed, Result: text, Error: "stopped: the worker was shut down"}
-		default:
-			return review.Outcome{Status: review.StatusFailed, Result: text,
-				Error: fmt.Sprintf("claude stopped without a result (%v): %s", waitErr, stderr.String())}
-		}
-	}()
-	// The result's count is claude's own for the whole run. Without one, the messages' counts are
-	// all there is: final for the messages that ended, estimated for the one claude was writing.
-	u := sum(used)
-	if result != nil && result.Usage != nil {
-		u = result.Usage.review()
-	}
-	if result != nil {
-		u.CostUSD = result.CostUSD
-	}
+	// The tokens are added after, whichever way the review ended.
+	u := r.before
+	u.CostUSD = cost
 	if u != (review.Usage{}) {
 		o.Tokens, o.Usage = u.Tokens(), &u
 	}
 	return o
+}
+
+// review runs the two steps. It returns how the review ended, and its cost when claude gave it for
+// all the review used.
+func (r *run) review(ctx context.Context) (review.Outcome, *float64) {
+	find := r.step(ctx, r.job.Prompt, "--session-id", r.job.SessionID)
+	// A new session's count by model is this run's, with the fork the run's own count leaves out.
+	var cost *float64
+	if find.result != nil {
+		r.settle(find.result.sessionUsage())
+		cost = find.result.CostUSD
+	} else {
+		r.settle(review.Usage{}, false)
+	}
+	status, note := r.stopped()
+	switch {
+	case status != "":
+		return review.Outcome{Status: status, Result: r.text, Error: note}, cost
+	case find.result == nil:
+		return review.Outcome{Status: review.StatusFailed, Result: r.text, Error: r.noResult(ctx, find)}, cost
+	case find.result.IsError:
+		return review.Outcome{Status: review.StatusFailed, Result: r.text, Error: find.result.Result}, cost
+	case strings.TrimSpace(find.result.Result) == "":
+		return review.Outcome{Status: review.StatusFailed, Error: "claude returned no answer"}, cost
+	case !r.forked:
+		// claude answers a command it doesn't have as a plain request, in its own way.
+		return review.Outcome{Status: review.StatusFailed, Result: find.result.Result,
+			Error: "claude didn't run " + r.job.Prompt + " as its review command: this text is not that review. Check the claude version of the worker"}, cost
+	}
+	text := find.result.Result
+	if r.tokens() > r.job.TokenCap {
+		return review.Outcome{Status: review.StatusCapped, Result: text,
+			Error: fmt.Sprintf("stopped at the token cap of %d, after the review: %s", r.job.TokenCap, noDrafts)}, cost
+	}
+
+	rep := r.step(ctx, r.job.ReportPrompt, "--resume", r.job.SessionID, "--json-schema", review.OutputSchema)
+	if rep.result == nil {
+		r.settle(review.Usage{}, false)
+		cost = nil // what the report used before it stopped has no cost
+	} else {
+		r.settle(rep.result.runUsage())
+		switch {
+		case rep.result.CostUSD == nil:
+			cost = nil
+		case cost != nil && !rep.result.wholeSession():
+			total := *cost + *rep.result.CostUSD
+			cost = &total
+		default:
+			cost = rep.result.CostUSD
+		}
+	}
+	// The review is done once it has its text. Without the report it has no draft comments.
+	done := func(why string) (review.Outcome, *float64) {
+		return review.Outcome{Status: review.StatusDone, Result: text, Error: why + ": " + noDrafts}, cost
+	}
+	status, note = r.stopped()
+	switch {
+	case status != "":
+		return review.Outcome{Status: status, Result: text, Error: note}, cost
+	case rep.result == nil && ctx.Err() != nil:
+		return review.Outcome{Status: review.StatusFailed, Result: text, Error: r.noResult(ctx, rep)}, cost
+	case rep.result == nil:
+		return done("the review's report failed (" + r.noResult(ctx, rep) + ")")
+	case rep.result.IsError:
+		return done("the review's report failed (" + rep.result.Result + ")")
+	}
+	var out review.Output
+	if err := json.Unmarshal(rep.result.StructuredOutput, &out); err != nil || out.Brief == nil {
+		return done("claude didn't return the review's report in the expected format")
+	}
+	relocate(&out, r.job.Dir)
+	drafts, note := out.Drafts(text)
+	return review.Outcome{Status: review.StatusDone, Result: text, Error: note, Drafts: &drafts,
+		Attention: out.ModelAttention(), Brief: out.Brief}, cost
+}
+
+// relocate makes each finding's file a path from the repository root: claude may give it from the
+// package's folder, or in full.
+func relocate(out *review.Output, dir string) {
+	head := filepath.Join(dir, review.HeadDir)
+	exists := func(file string) bool {
+		_, err := os.Stat(filepath.Join(head, file))
+		return err == nil
+	}
+	for i, f := range out.Findings {
+		file := strings.TrimPrefix(strings.TrimPrefix(f.File, head+"/"), "./")
+		// A repository may have a head folder of its own: then the path is already from its root.
+		if rest, ok := strings.CutPrefix(file, review.HeadDir+"/"); ok && !exists(file) {
+			file = rest
+		}
+		out.Findings[i].File = file
+	}
 }
 
 func sum(m map[string]message) review.Usage {

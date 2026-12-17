@@ -3,7 +3,10 @@ package review
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -147,18 +150,22 @@ func lineText(c Comment) string {
 	return fmt.Sprint(c.Line)
 }
 
-// Output is what claude returns for a review, checked against OutputSchema.
+// severityLabels are the severities /code-review gives a finding, with how a comment shows each.
+var severityLabels = map[string]string{"important": "Important", "pre_existing": "Pre-existing", "nit": "Nit"}
+
+// Finding is one finding of the review, as its report copies it from /code-review's answer.
+type Finding struct {
+	File            string `json:"file"` // from the repository root
+	Line            int    `json:"line"` // in the PR's version of the file
+	Severity        string `json:"severity"`
+	Summary         string `json:"summary"`
+	FailureScenario string `json:"failure_scenario"`
+}
+
+// Output is the report claude returns after a review, checked against OutputSchema.
 type Output struct {
-	Review   string `json:"review"`  // the Markdown review, for the maintainer
-	Main     string `json:"summary"` // the draft main comment, for the PR author
-	Comments []struct {
-		Path      string `json:"path"`
-		Line      int    `json:"line"`
-		StartLine int    `json:"start_line"`
-		Side      string `json:"side"`
-		Severity  string `json:"severity"`
-		Body      string `json:"body"`
-	} `json:"comments"`
+	Findings  []Finding   `json:"findings"`
+	Main      string      `json:"summary"`   // the draft main comment, for the PR author
 	Attention []Attention `json:"attention"` // the points the maintainer must look at, see ModelAttention
 	Brief     *Brief      `json:"brief"`
 }
@@ -173,43 +180,75 @@ func (o Output) ModelAttention() []Attention {
 	return out
 }
 
-// Drafts turns claude's comments into drafts, each starting with its severity.
-func (o Output) Drafts() Drafts {
-	d := Drafts{Main: o.Main, Comments: []Comment{}}
-	for _, c := range o.Comments {
-		body := strings.TrimSpace(c.Body)
-		if c.Severity != "" {
-			body = "[" + c.Severity + "] " + body
+var (
+	// spaces matches any run of white space: the report may wrap a finding's lines differently.
+	spaces = regexp.MustCompile(`\s+`)
+	// findingsHeader matches the line /code-review starts its list with, such as "5 findings (3 nits):".
+	findingsHeader = regexp.MustCompile(`(?m)^\s*(\d+)\s+findings?\b`)
+)
+
+// Drafts turns the report's findings into draft comments for the PR author, on the new code: one
+// for each finding whose text is in the review itself, word for word. The report is a second
+// answer of the AI, and a finding it changed or made up is not the review's. note says, for the
+// maintainer, what the report changed or left out. It is empty when the report matches the review.
+func (o Output) Drafts(reviewText string) (d Drafts, note string) {
+	flat := func(s string) string { return strings.TrimSpace(spaces.ReplaceAllString(s, " ")) }
+	text := flat(reviewText)
+	d = Drafts{Main: strings.TrimSpace(o.Main), Comments: []Comment{}}
+	changed := 0
+	for _, f := range o.Findings {
+		if !strings.Contains(text, flat(f.Summary)) || !strings.Contains(text, flat(f.FailureScenario)) {
+			changed++
+			continue
 		}
-		d.Comments = append(d.Comments, Comment{Path: c.Path, Line: c.Line, StartLine: c.StartLine, Side: c.Side, Body: body})
+		body := strings.TrimSpace(f.Summary)
+		if label := severityLabels[f.Severity]; label != "" {
+			body = "[" + label + "] " + body
+		}
+		if s := strings.TrimSpace(f.FailureScenario); s != "" {
+			body += "\n\nFailure scenario: " + s
+		}
+		d.Comments = append(d.Comments, Comment{Path: f.File, Line: f.Line, Side: SideRight, Body: body})
 	}
-	return d
+	var notes []string
+	if changed > 0 {
+		notes = append(notes, fmt.Sprintf("%d of the report's findings are not in the review word for word, and have no draft comment", changed))
+	}
+	// A review that corrects itself writes its list again: the last one is its answer.
+	if heads := findingsHeader.FindAllStringSubmatch(reviewText, -1); len(heads) > 0 {
+		if stated, _ := strconv.Atoi(heads[len(heads)-1][1]); stated != len(o.Findings) {
+			notes = append(notes, fmt.Sprintf("the review has %d findings and its report has %d", stated, len(o.Findings)))
+		}
+	}
+	if len(notes) > 0 {
+		note = "the review's report doesn't match its text: " + strings.Join(notes, "; ") + ". Check the draft comments against the review"
+	}
+	return d, note
 }
 
-// OutputSchema is the JSON schema claude's answer must match (claude --json-schema).
+// OutputSchema is the JSON schema claude's report must match (claude --json-schema).
 var OutputSchema = func() string {
 	str := map[string]any{"type": "string"}
+	text := map[string]any{"type": "string", "minLength": 1}
 	schema := map[string]any{
 		"type":     "object",
-		"required": []string{"review", "summary", "comments", "attention", "brief"},
+		"required": []string{"findings", "summary", "attention", "brief"},
 		"properties": map[string]any{
-			"review":  map[string]any{"type": "string", "minLength": 1},
-			"summary": str,
-			"comments": map[string]any{
+			"findings": map[string]any{
 				"type": "array",
 				"items": map[string]any{
 					"type":     "object",
-					"required": []string{"path", "line", "side", "severity", "body"},
+					"required": []string{"file", "line", "severity", "summary", "failure_scenario"},
 					"properties": map[string]any{
-						"path":       str,
-						"line":       map[string]any{"type": "integer", "minimum": 1},
-						"start_line": map[string]any{"type": "integer", "minimum": 1},
-						"side":       map[string]any{"enum": []string{SideRight, SideLeft}},
-						"severity":   map[string]any{"enum": []string{"Critical", "High", "Medium", "Low"}},
-						"body":       str,
+						"file":             text,
+						"line":             map[string]any{"type": "integer", "minimum": 1},
+						"severity":         map[string]any{"enum": slices.Sorted(maps.Keys(severityLabels))},
+						"summary":          text,
+						"failure_scenario": str,
 					},
 				},
 			},
+			"summary": str,
 			"attention": map[string]any{
 				"type":     "array",
 				"maxItems": MaxAttention,
@@ -218,7 +257,7 @@ var OutputSchema = func() string {
 					"required": []string{"kind", "title", "detail"},
 					"properties": map[string]any{
 						"kind":   map[string]any{"enum": AttentionKinds},
-						"title":  map[string]any{"type": "string", "minLength": 1},
+						"title":  text,
 						"detail": str,
 						"path":   str,
 					},
@@ -226,7 +265,7 @@ var OutputSchema = func() string {
 			},
 		},
 	}
-	brief := map[string]any{"explain": map[string]any{"type": "string", "minLength": 1}}
+	brief := map[string]any{"explain": text}
 	required := []string{"explain"}
 	for name, levels := range briefLevels {
 		brief[name] = map[string]any{

@@ -150,7 +150,7 @@ func TestReviewLifecycle(t *testing.T) {
 		t.Errorf("ClaimReview() with nothing queued = %v, %v; want false", ok, err)
 	}
 	fromFiles := review.Attention{Kind: review.KindSensitive, Title: "CI workflows", Source: review.SourceFiles}
-	if started, err := s.StartReview(ctx, r.ID, "the prompt", nil, []review.Attention{fromFiles}); !started || err != nil {
+	if started, err := s.StartReview(ctx, r.ID, review.Job{Prompt: "the prompt", BaseSHA: "fork point", Attention: []review.Attention{fromFiles}}); !started || err != nil {
 		t.Fatalf("StartReview() = %v, %v", started, err)
 	}
 	if stop, err := s.ReviewProgress(ctx, r.ID, 500); stop || err != nil {
@@ -178,8 +178,8 @@ func TestReviewLifecycle(t *testing.T) {
 		t.Errorf("ReviewProgress() of an unknown review = %v, %v; want stop", stop, err)
 	}
 
-	if got, ok, _ := s.Review(ctx, r.ID); !reflect.DeepEqual(got.Attention, []review.Attention{fromFiles, fromModel}) || !ok {
-		t.Errorf("Review().Attention = %+v, want the files' then the AI's, unticked", got.Attention)
+	if got, ok, _ := s.Review(ctx, r.ID); !reflect.DeepEqual(got.Attention, []review.Attention{fromFiles, fromModel}) || !ok || got.BaseSHA != "fork point" {
+		t.Errorf("Review() = attention %+v, base %q; want the files' points then the AI's, unticked, and the base it started with", got.Attention, got.BaseSHA)
 	}
 	for _, index := range []int{2, -1} {
 		if ok, err := s.CheckAttention(ctx, r.ID, index, true); ok || err != nil {
@@ -256,7 +256,7 @@ func TestCancelReview(t *testing.T) {
 	if c, err := s.CancelRequested(ctx, r.ID); !c || err != nil {
 		t.Errorf("CancelRequested() = %v, %v; want true", c, err)
 	}
-	if started, err := s.StartReview(ctx, r.ID, "prompt", nil, nil); started || err != nil {
+	if started, err := s.StartReview(ctx, r.ID, review.Job{}); started || err != nil {
 		t.Errorf("StartReview(canceled) = %v, %v; want false", started, err)
 	}
 
@@ -266,7 +266,7 @@ func TestCancelReview(t *testing.T) {
 	}
 	r, _ = s.CreateReview(ctx, request)
 	_, _, _ = s.ClaimReview(ctx)
-	_, _ = s.StartReview(ctx, r.ID, "prompt", nil, nil)
+	_, _ = s.StartReview(ctx, r.ID, review.Job{})
 	if ok, err := s.CancelReview(ctx, r.ID); !ok || err != nil {
 		t.Fatalf("CancelReview(running) = %v, %v", ok, err)
 	}
@@ -295,7 +295,7 @@ func setUp(t *testing.T, s *Store) (running, preparing, queued review.Review) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.StartReview(ctx, running.ID, "prompt", nil, nil); err != nil {
+	if _, err := s.StartReview(ctx, running.ID, review.Job{}); err != nil {
 		t.Fatal(err)
 	}
 	return running, preparing, queued
@@ -332,7 +332,7 @@ func TestReviewChangeNeedsItsEvent(t *testing.T) {
 	if _, _, err := s.ClaimReview(ctx); err == nil {
 		t.Error("ClaimReview() succeeded without its event")
 	}
-	if _, err := s.StartReview(ctx, preparing.ID, "prompt", nil, nil); err == nil {
+	if _, err := s.StartReview(ctx, preparing.ID, review.Job{}); err == nil {
 		t.Error("StartReview() succeeded without its event")
 	}
 	if _, err := s.CancelReview(ctx, queued.ID); err == nil {

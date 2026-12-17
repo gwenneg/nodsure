@@ -1,6 +1,7 @@
 ARG GO_IMAGE=golang:1.27-trixie
 
 # Installs the Claude CLI with the official installer, which checks the download's checksum.
+# A review is this version's /code-review: a new version can review differently.
 FROM debian:trixie-slim AS claude
 ARG CLAUDE_VERSION=2.1.332
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \

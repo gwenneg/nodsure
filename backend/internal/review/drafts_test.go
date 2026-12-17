@@ -158,22 +158,38 @@ func TestBodies(t *testing.T) {
 	}
 }
 
-// claude's answer becomes the review text and drafts that start with their severity.
+// The report's findings become drafts that start with their severity, when the review itself has
+// their text.
 func TestOutputDrafts(t *testing.T) {
+	// The review as /code-review prints it: the report may wrap its lines differently.
+	reviewText := "2 findings (1 nit):\n\n1. `a.go:4`: Retries never stop.\n   Fix: add a limit.\n\n   Failure scenario: The server is down.\n\n" +
+		"2. Nit `b.go:1`: The log says the wrong file.\n\n   Failure scenario: Any error."
 	var out Output
-	answer := `{"review":"## Findings","summary":"Fix the retry.","comments":[
-		{"path":"a.go","line":4,"start_line":2,"side":"RIGHT","severity":"High","body":" Retries forever. "},
-		{"path":"b.go","line":1,"side":"LEFT","severity":"Low","body":"Keep this."}],
+	answer := `{"summary":" Fix the retry. ","findings":[
+		{"file":"a.go","line":4,"severity":"important","summary":"Retries never stop. Fix: add a limit.","failure_scenario":"The server is down."},
+		{"file":"b.go","line":1,"severity":"pre_existing","summary":"The log says the wrong file.","failure_scenario":""},
+		{"file":"c.go","line":9,"severity":"important","summary":"The cache is never emptied.","failure_scenario":"Any error."},
+		{"file":"b.go","line":1,"severity":"nit","summary":"The log says the wrong file.","failure_scenario":"Under load."}],
 		"attention":[{"kind":"decision","title":"Retry forever?","detail":"Your call.","source":"files"}]}`
 	if err := json.Unmarshal([]byte(answer), &out); err != nil {
 		t.Fatal(err)
 	}
 	want := Drafts{Main: "Fix the retry.", Comments: []Comment{
-		{Path: "a.go", Line: 4, StartLine: 2, Side: SideRight, Body: "[High] Retries forever."},
-		{Path: "b.go", Line: 1, Side: SideLeft, Body: "[Low] Keep this."},
+		{Path: "a.go", Line: 4, Side: SideRight, Body: "[Important] Retries never stop. Fix: add a limit.\n\nFailure scenario: The server is down."},
+		{Path: "b.go", Line: 1, Side: SideRight, Body: "[Pre-existing] The log says the wrong file."},
 	}}
-	if got := out.Drafts(); !reflect.DeepEqual(got, want) || out.Review != "## Findings" {
-		t.Errorf("Drafts() = %+v, review %q\nwant %+v", got, out.Review, want)
+	// The last two are not the review's: a summary it doesn't have, and a failure scenario it doesn't
+	// have. And the review says it has 2 findings, not 4.
+	wantNote := "the review's report doesn't match its text: 2 of the report's findings are not in the review word for word, and have no draft comment; " +
+		"the review has 2 findings and its report has 4. Check the draft comments against the review"
+	if got, note := out.Drafts(reviewText); !reflect.DeepEqual(got, want) || note != wantNote {
+		t.Errorf("Drafts() = %+v, note %q\nwant %+v, note %q", got, note, want, wantNote)
+	}
+	// A report with the review's findings, all of them, has no note. A review that corrects itself
+	// writes its list again: the last count is the one that holds.
+	out.Findings = out.Findings[:2]
+	if _, note := out.Drafts("3 findings:\n\nOn reflection, one of them is wrong.\n\n" + reviewText); note != "" {
+		t.Errorf("Drafts() of a report that matches the review: note %q, want none", note)
 	}
 	// The AI's points are marked as its own, whatever it says.
 	wantAttention := []Attention{{Kind: KindDecision, Title: "Retry forever?", Detail: "Your call.", Source: SourceModel}}
@@ -188,14 +204,16 @@ func TestOutputDrafts(t *testing.T) {
 	var schema struct {
 		Required   []string `json:"required"`
 		Properties struct {
-			Review struct {
-				MinLength int `json:"minLength"`
-			} `json:"review"`
-			Comments struct {
+			Findings struct {
 				Items struct {
-					Required []string `json:"required"`
+					Required   []string `json:"required"`
+					Properties struct {
+						Severity struct {
+							Enum []string `json:"enum"`
+						} `json:"severity"`
+					} `json:"properties"`
 				} `json:"items"`
-			} `json:"comments"`
+			} `json:"findings"`
 			Brief struct {
 				Required []string `json:"required"`
 			} `json:"brief"`
@@ -204,8 +222,10 @@ func TestOutputDrafts(t *testing.T) {
 	if err := json.Unmarshal([]byte(OutputSchema), &schema); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(schema.Required, []string{"review", "summary", "comments", "attention", "brief"}) || schema.Properties.Review.MinLength != 1 ||
-		!strings.Contains(strings.Join(schema.Properties.Comments.Items.Required, ","), "severity") ||
+	items := schema.Properties.Findings.Items
+	if !slices.Equal(schema.Required, []string{"findings", "summary", "attention", "brief"}) ||
+		!slices.Equal(items.Required, []string{"file", "line", "severity", "summary", "failure_scenario"}) ||
+		!slices.Equal(items.Properties.Severity.Enum, []string{"important", "nit", "pre_existing"}) ||
 		!slices.Equal(schema.Properties.Brief.Required, []string{"confidence", "explain", "reach", "risk", "tests", "undo"}) {
 		t.Errorf("schema = %s", OutputSchema)
 	}

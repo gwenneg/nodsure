@@ -65,7 +65,7 @@ func TestFileAttentionSummary(t *testing.T) {
 	if got[1].Path != "a/auth.go" || got[1].Detail != "A mistake here can expose accounts, permissions or credentials. Files: a/auth.go, b/auth.go, c/auth.go, and 1 more." {
 		t.Errorf("got[1] = %+v", got[1])
 	}
-	if got[2].Kind != KindUnchecked || got[2].Title != "Diff too long for the prompt" || got[2].Source != SourceFiles {
+	if got[2].Kind != KindUnchecked || got[2].Title != "Diff too large" || got[2].Source != SourceFiles {
 		t.Errorf("got[2] = %+v", got[2])
 	}
 }

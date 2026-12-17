@@ -87,7 +87,7 @@ var securityWords = []string{"auth", "authn", "authz", "authentication", "author
 	"credentials", "permission", "permissions", "rbac", "acl", "crypto", "security", "csrf"}
 
 // FileAttention finds the points the changed files call for, without the AI: the areas pathRules
-// cover, a diff too long for the prompt, and a diff that couldn't be read (files is nil then).
+// cover, a diff too large to download in full, and a diff that couldn't be read (files is nil then).
 func FileAttention(files ChangedFiles, diffTruncated bool) []Attention {
 	paths := make([]string, 0, len(files))
 	for p := range files {
@@ -112,8 +112,8 @@ func FileAttention(files ChangedFiles, diffTruncated bool) []Attention {
 			Detail: "The diff couldn't be read, so the changed files weren't checked for sensitive areas. Look at the list of files on GitHub."})
 	}
 	if diffTruncated {
-		out = append(out, Attention{Kind: KindUnchecked, Title: "Diff too long for the prompt", Source: SourceFiles,
-			Detail: "The AI got only the start of the diff, and had to read the changed files for the rest: it may have missed changes."})
+		out = append(out, Attention{Kind: KindUnchecked, Title: "Diff too large", Source: SourceFiles,
+			Detail: "The diff is too large to download in full: the AI reviewed only its first files, and missed the changes in the others."})
 	}
 	return out
 }

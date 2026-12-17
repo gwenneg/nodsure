@@ -22,9 +22,9 @@ const (
 	// continuedFor is how long the api keeps a continued review's code across its own restarts: the
 	// worker may still have the session open. Older code is from a session that ended unseen.
 	continuedFor = 24 * time.Hour
-	// maxCheckout limits the size of a checked-out repository.
+	// maxCheckout limits the size of a checked-out repository: a review package has two.
 	maxCheckout = 1 << 30
-	// prepareTimeout limits downloading and unpacking a repository.
+	// prepareTimeout limits downloading and unpacking a review package.
 	prepareTimeout = 10 * time.Minute
 	// workerTimeout is how long the worker can go without calling the api before it counts as
 	// missing. An idle worker calls at least every 25s (the long poll) plus 5s after an error.
@@ -41,7 +41,7 @@ const (
 type Store interface {
 	ClaimReview(ctx context.Context) (Review, bool, error)
 	CancelRequested(ctx context.Context, id int64) (bool, error)
-	StartReview(ctx context.Context, id int64, prompt string, lines DiffLines, attention []Attention) (bool, error)
+	StartReview(ctx context.Context, id int64, job Job) (bool, error)
 	ReviewProgress(ctx context.Context, id int64, tokens int) (stop bool, err error)
 	FinishReview(ctx context.Context, id int64, o Outcome) error
 	RunningReviews(ctx context.Context) ([]int64, error)
@@ -50,12 +50,12 @@ type Store interface {
 
 // GitHub is the part of github.Client the broker uses.
 type GitHub interface {
-	PullRequest(ctx context.Context, repo string, number int, sha string) (PR, error)
+	PullRequest(ctx context.Context, repo string, number int, sha, base string) (PR, error)
 	Tarball(ctx context.Context, repo, sha string) (io.ReadCloser, error)
 }
 
 // Broker hands reviews to the worker. It runs in the api, so the worker needs neither the
-// database nor GitHub: the api downloads the code into a volume the worker mounts read-only.
+// database nor GitHub: the api builds each review's package in a volume the worker mounts read-only.
 //
 // Run prepares one review at a time, on its own context, and waits for the worker to take it in
 // Next. So a slow download doesn't depend on the worker's request, and a lost request doesn't
@@ -243,27 +243,41 @@ func (b *Broker) canceled(ctx context.Context, id int64) bool {
 func (b *Broker) prepare(ctx context.Context, r Review) (Job, error) {
 	ctx, cancel := context.WithTimeout(ctx, prepareTimeout)
 	defer cancel()
-	pr, err := b.gh.PullRequest(ctx, r.Repo, r.Number, r.HeadSHA) // the commit the user saw in the queue
+	pr, dir, err := b.pack(ctx, r)
 	if err != nil {
 		return Job{}, err
 	}
-	dir, err := b.download(ctx, r)
-	if err != nil {
-		return Job{}, err
-	}
-	return Job{ID: r.ID, Model: r.Model, Effort: r.Effort, TokenCap: r.TokenCap, SessionID: r.SessionID,
-		Dir: dir, Prompt: Prompt(pr, r.Context), Lines: pr.Lines, Attention: FileAttention(pr.Files, pr.DiffTruncated)}, nil
+	return Job{ID: r.ID, Model: r.Model, Effort: r.Effort, TokenCap: r.TokenCap, SessionID: r.SessionID, Dir: dir,
+		Prompt: FindPrompt, ReportPrompt: ReportPrompt(r.Context), Lines: pr.Lines, BaseSHA: pr.BaseSHA,
+		Attention: FileAttention(pr.Files, pr.DiffTruncated)}, nil
 }
 
-// download writes the review's code, at the commit it reviews, into its checkout.
-func (b *Broker) download(ctx context.Context, r Review) (string, error) {
-	tarball, err := b.gh.Tarball(ctx, r.Repo, r.HeadSHA)
+// pack builds the review's package in its checkout: the code at the commit it reviews (the one
+// the user saw in the queue) and at the merge base, and the api's files about the change. An
+// ended review gets the package it had: the same two commits.
+func (b *Broker) pack(ctx context.Context, r Review) (PR, string, error) {
+	dir := b.dir(r.ID)
+	pr, err := b.gh.PullRequest(ctx, r.Repo, r.Number, r.HeadSHA, r.BaseSHA)
 	if err != nil {
-		return "", err
+		return pr, dir, err
+	}
+	if err := b.download(ctx, r.Repo, r.HeadSHA, filepath.Join(dir, HeadDir)); err != nil {
+		return pr, dir, err
+	}
+	if err := b.download(ctx, r.Repo, pr.BaseSHA, filepath.Join(dir, BaseDir)); err != nil {
+		return pr, dir, err
+	}
+	return pr, dir, WritePack(dir, pr)
+}
+
+// download unpacks the repository at a commit into dir.
+func (b *Broker) download(ctx context.Context, repo, sha, dir string) error {
+	tarball, err := b.gh.Tarball(ctx, repo, sha)
+	if err != nil {
+		return err
 	}
 	defer tarball.Close()
-	dir := b.dir(r.ID)
-	return dir, checkout.Extract(tarball, dir, maxCheckout)
+	return checkout.Extract(tarball, dir, maxCheckout)
 }
 
 func (b *Broker) dir(id int64) string { return filepath.Join(b.checkouts, strconv.FormatInt(id, 10)) }
@@ -275,7 +289,7 @@ func (b *Broker) Session(ctx context.Context, id int64) (Resume, error) {
 	return Resume{SessionID: r.SessionID, Model: r.Model, Effort: r.Effort}, err
 }
 
-// PrepareContinue downloads the code of an ended review again, at the commit it reviewed, so
+// PrepareContinue builds the package of an ended review again, at the commits it reviewed, so
 // `worker continue` can open its claude session in it. The worker calls RemoveCheckout after. The
 // download is recorded next to the checkout, so an earlier session's cleanup, or a late Finish,
 // doesn't delete it, and an api restart keeps it.
@@ -307,7 +321,13 @@ func (b *Broker) PrepareContinue(ctx context.Context, id int64) (Resume, error) 
 	if err := os.RemoveAll(b.dir(id)); err != nil {
 		return Resume{}, err
 	}
-	dir, err := b.download(ctx, r)
+	// A review from before review packages ran in the code at its head, alone.
+	dir := b.dir(id)
+	if r.BaseSHA == "" {
+		err = b.download(ctx, r.Repo, r.HeadSHA, dir)
+	} else {
+		_, _, err = b.pack(ctx, r)
+	}
 	if err != nil {
 		_ = os.RemoveAll(b.dir(id))
 		_ = os.Remove(b.continued(id))
@@ -366,7 +386,7 @@ func (b *Broker) Next(ctx context.Context, wait time.Duration) (Job, bool, error
 		case job = <-b.ready:
 		}
 		// The review is ours now: don't let the worker's request cancel the update.
-		started, err := b.store.StartReview(context.WithoutCancel(ctx), job.ID, job.Prompt, job.Lines, job.Attention)
+		started, err := b.store.StartReview(context.WithoutCancel(ctx), job.ID, job)
 		if err != nil || !started {
 			o := Outcome{Status: StatusCanceled}
 			if err != nil {
